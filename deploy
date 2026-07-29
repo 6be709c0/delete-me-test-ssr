@@ -1,0 +1,615 @@
+#!/bin/bash
+set -e
+set -o pipefail
+
+# Origin: /common/api/astro-aws-deploy-cli/deploy.sh (itself from the
+# app.upmatch.io root `./upmatch` script). See that README.md for the design
+# notes and the adaptation checklist.
+#
+# Adapted for this repo, which is an emergy.cloud template
+# (.emergy-cloud/config.json -> "ssr-website-astro") instantiated once per
+# project. There is therefore nothing project-specific to hardcode: the
+# Configuration block below reads the SAME variables that the platform sets as
+# GitHub repository variables for .github/workflows/. Use the same values
+# locally and a local run targets exactly what CI targets.
+#
+# Set them in your shell, or in infrastructure/deploy.env (sourced below):
+#   PROJECT_ID, AWS_ACCOUNT_ID, AWS_REGION, TF_BACKEND_BUCKET,
+#   TF_STATE_KEY_PREFIX, and the TF_VAR_* inputs the terraform root needs.
+
+# Get script directory to handle relative paths
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WEBSITE_DIR="$SCRIPT_DIR/website"
+INFRA_DIR="$SCRIPT_DIR/infrastructure"
+
+# Sourced BEFORE the Configuration block so values set there (PROJECT_ID in
+# particular) feed the derived defaults below.
+if [ -f "$INFRA_DIR/deploy.env" ]; then
+    # shellcheck disable=SC1090
+    source "$INFRA_DIR/deploy.env"
+fi
+
+# Configuration - every value is overridable from the environment; none is
+# baked in. Missing required ones are reported by check_env/preflight rather
+# than at assignment, so `./deploy help` works on a bare checkout.
+export AWS_ACCOUNT_ID="${AWS_ACCOUNT_ID:-}"
+export PROJECT_ID="${PROJECT_ID:-}"
+export AWS_REGION="${AWS_REGION:-us-east-1}"
+# Platform convention (deploy.yml): <PROJECT_ID>-artifacts unless overridden.
+export S3_BUCKET="${ARTIFACT_BUCKET:-${PROJECT_ID}-artifacts}"
+
+# Terraform backend. Locking is S3-native (`use_lockfile=true`), matching
+# .github/workflows/update-infrastructure.yml - the DynamoDB lock table is
+# deprecated in Terraform and is NOT used here.
+TF_BACKEND_BUCKET="${TF_BACKEND_BUCKET:-}"
+TF_STATE_KEY="${TF_STATE_KEY_PREFIX:-default-project}/terraform.tfstate"
+
+# Colors for output
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+NC='\033[0m' # No Color
+
+valid_env() { [[ "$1" =~ ^(dev|staging|prod)$ ]]; }
+
+# This template ships secrets-off (website/ssr/lambda.js has USE_SECRETS=false
+# and infrastructure/required-secret-keys.txt lists no keys), so preflight
+# skips the secret checks entirely. Kept for projects that turn secrets on:
+# one JSON secret per environment, named <env>/<project id>.
+secret_id_for_env() { echo "$1/$PROJECT_ID"; }
+
+# Check required environment variables
+check_env() {
+    local missing="" v
+    [ -z "$PROJECT_ID" ] && missing="$missing PROJECT_ID"
+    [ -z "$AWS_ACCOUNT_ID" ] && missing="$missing AWS_ACCOUNT_ID"
+
+    if [ -n "$missing" ]; then
+        echo -e "${RED}Error: required variable(s) not set:${NC}"
+        for v in $missing; do echo -e "    ${RED}- $v${NC}"; done
+        echo ""
+        echo "Set them in your shell or in infrastructure/deploy.env, e.g.:"
+        echo "  export PROJECT_ID=<project id>"
+        echo "  export AWS_ACCOUNT_ID=<aws account id>"
+        echo ""
+        echo "Use the same values as the emergy platform repository variables"
+        echo "read by .github/workflows/ so local runs and CI stay in sync."
+        exit 1
+    fi
+}
+
+# Check AWS authentication
+check_aws_auth() {
+    echo -e "${YELLOW}Checking AWS authentication...${NC}"
+
+    # Get caller identity. The assignment must live in the `if` condition:
+    # under `set -e` a bare failing assignment kills the script before the
+    # error message below can print.
+    local IDENTITY
+    if ! IDENTITY=$(aws sts get-caller-identity 2>&1); then
+        echo -e "${RED}Error: AWS authentication failed${NC}"
+        echo "$IDENTITY"
+        echo ""
+        echo "Assume the project's role first - see README.md for the"
+        echo "'aws sts assume-role' snippet."
+        exit 1
+    fi
+
+    # Extract account from JSON response
+    local ACCOUNT
+    ACCOUNT=$(echo "$IDENTITY" | grep -o '"Account": "[^"]*"' | cut -d'"' -f4)
+
+    if [ "$ACCOUNT" != "$AWS_ACCOUNT_ID" ]; then
+        echo -e "${RED}Error: AWS account mismatch${NC}"
+        echo "Expected: $AWS_ACCOUNT_ID"
+        echo "Got: $ACCOUNT"
+        echo ""
+        echo "Please assume the correct role for account $AWS_ACCOUNT_ID"
+        exit 1
+    fi
+
+    echo -e "${GREEN}✓ Authenticated to account $ACCOUNT${NC}"
+}
+
+# Preflight: fail fast and report exactly what's missing BEFORE deploying.
+#   preflight <env> <mode>   mode = secret | code | infra
+preflight() {
+    local ENV=$1
+    local MODE=$2
+    local ok=0
+
+    echo -e "${YELLOW}===== Preflight ($ENV / $MODE) =====${NC}"
+
+    if ! valid_env "$ENV"; then
+        echo -e "${RED}✗ invalid environment '$ENV' (use dev|staging|prod)${NC}"
+        return 1
+    fi
+    echo -e "${GREEN}✓ environment: $ENV${NC}"
+
+    # Config present (exits on failure), then AWS auth + correct account
+    check_env
+    echo -e "${GREEN}✓ project: $PROJECT_ID (account $AWS_ACCOUNT_ID, $AWS_REGION)${NC}"
+    check_aws_auth
+
+    # The required-keys manifest drives the secret checks: if it lists no
+    # keys, the project runs secrets-off and there is nothing to verify.
+    local MANIFEST="$INFRA_DIR/required-secret-keys.txt"
+    local required="" key
+    if [ -f "$MANIFEST" ]; then
+        while IFS= read -r key; do
+            key="${key%%#*}"
+            key="$(echo -n "$key" | tr -d '[:space:]')"
+            [ -z "$key" ] && continue
+            required="$required $key"
+        done < "$MANIFEST"
+    fi
+
+    local SID
+    SID=$(secret_id_for_env "$ENV")
+    if [ -z "$required" ]; then
+        echo -e "${YELLOW}- secret checks skipped: no keys in required-secret-keys.txt (secrets off)${NC}"
+    elif ! aws secretsmanager describe-secret --secret-id "$SID" --region "$AWS_REGION" >/dev/null 2>&1; then
+        echo -e "${RED}✗ Secrets Manager secret not found: $SID${NC}"
+        ok=1
+    else
+        echo -e "${GREEN}✓ secret exists: $SID${NC}"
+
+        # Required keys present (compares KEYS only - never prints values)
+        local present
+        present=$(aws secretsmanager get-secret-value --secret-id "$SID" --region "$AWS_REGION" --query SecretString --output text 2>/dev/null | jq -r 'keys[]' 2>/dev/null || true)
+        if [ -z "$present" ]; then
+            echo -e "${RED}✗ could not read/parse secret JSON for $SID${NC}"
+            ok=1
+        else
+            local missing=""
+            for key in $required; do
+                echo "$present" | grep -qx "$key" || missing="$missing $key"
+            done
+            if [ -n "$missing" ]; then
+                echo -e "${RED}✗ secret $SID is missing required keys:${NC}"
+                for key in $missing; do echo -e "    ${RED}- $key${NC}"; done
+                ok=1
+            else
+                echo -e "${GREEN}✓ secret has all required keys${NC}"
+            fi
+        fi
+    fi
+
+    # Mode-specific checks
+    if [ "$MODE" = "code" ]; then
+        if [ -f "$SCRIPT_DIR/.last_build" ]; then
+            echo -e "${GREEN}✓ build artifact: $(cat "$SCRIPT_DIR/.last_build")${NC}"
+        else
+            echo -e "${RED}✗ no build found - run './deploy build' first (or use 'ship')${NC}"
+            ok=1
+        fi
+    elif [ "$MODE" = "infra" ]; then
+        if command -v terraform >/dev/null 2>&1; then
+            echo -e "${GREEN}✓ terraform installed${NC}"
+        else
+            echo -e "${RED}✗ terraform is not installed${NC}"
+            ok=1
+        fi
+        if [ -n "$TF_BACKEND_BUCKET" ]; then
+            echo -e "${GREEN}✓ terraform backend: s3://$TF_BACKEND_BUCKET/$TF_STATE_KEY${NC}"
+        else
+            echo -e "${RED}✗ TF_BACKEND_BUCKET is not set (see infrastructure/deploy.env)${NC}"
+            ok=1
+        fi
+        local v tfmissing=""
+        for v in TF_VAR_aws_account_number TF_VAR_project_id TF_VAR_base_domain TF_VAR_aws_website_acm_arn; do
+            [ -z "${!v}" ] && tfmissing="$tfmissing $v"
+        done
+        if [ -n "$tfmissing" ]; then
+            echo -e "${RED}✗ missing non-secret Terraform vars (set them in infrastructure/deploy.env):${NC}"
+            for v in $tfmissing; do echo -e "    ${RED}- $v${NC}"; done
+            ok=1
+        else
+            echo -e "${GREEN}✓ terraform variables set${NC}"
+        fi
+    fi
+
+    if [ "$ok" -ne 0 ]; then
+        echo -e "${RED}===== Preflight FAILED ($ENV) - fix the above; nothing was deployed =====${NC}"
+        return 1
+    fi
+    echo -e "${GREEN}===== Preflight OK ($ENV) =====${NC}"
+    return 0
+}
+
+# Build command
+build() {
+    check_env
+    check_aws_auth
+
+    echo -e "${YELLOW}===== Building website =====${NC}"
+
+    cd "$WEBSITE_DIR"
+    npm run build
+
+    echo "$(git log --format="%H" -n 1)" > dist/version.txt
+    npm run prepare:aws
+
+    cd ./ssr_dist && zip -r ../server.zip .
+    cd ..
+
+    export COMMIT_SHA="manual-$(date +'%Y-%m-%d_%H%M%S')"
+
+    echo -e "${YELLOW}Uploading to S3 (COMMIT_SHA: $COMMIT_SHA)...${NC}"
+    aws s3 cp ./dist/client s3://$S3_BUCKET/builds/$COMMIT_SHA/client --recursive
+    aws s3 cp ./dist/version.txt s3://$S3_BUCKET/builds/$COMMIT_SHA/
+    aws s3 cp ./server.zip s3://$S3_BUCKET/builds/$COMMIT_SHA/
+
+    # Save commit SHA for deploy command
+    echo "$COMMIT_SHA" > "$SCRIPT_DIR/.last_build"
+
+    echo -e "${GREEN}===== Build complete =====${NC}"
+    echo -e "COMMIT_SHA: ${YELLOW}$COMMIT_SHA${NC}"
+    echo -e "Run ${YELLOW}./deploy deploy dev${NC} to deploy"
+}
+
+# Deploy to environment
+deploy_to_env() {
+    check_env
+    check_aws_auth
+
+    local ENV=$1
+
+    if [ -z "$ENV" ]; then
+        echo -e "${RED}Error: Environment parameter required (dev, staging, or prod)${NC}"
+        return 1
+    fi
+
+    # Validate environment
+    if [[ ! "$ENV" =~ ^(dev|staging|prod)$ ]]; then
+        echo -e "${RED}Error: Invalid environment. Must be dev, staging, or prod${NC}"
+        return 1
+    fi
+
+    # Always get commit SHA from last build file
+    if [ -f "$SCRIPT_DIR/.last_build" ]; then
+        export COMMIT_SHA=$(cat "$SCRIPT_DIR/.last_build")
+        echo -e "Using last build: ${YELLOW}$COMMIT_SHA${NC}"
+    else
+        echo -e "${RED}Error: No build found. Run './deploy build' first${NC}"
+        return 1
+    fi
+
+    echo -e "${YELLOW}===== Deploying to $ENV environment =====${NC}"
+
+    SRC="s3://$S3_BUCKET/builds/$COMMIT_SHA"
+    TARGET="s3://${PROJECT_ID}-${ENV}-website"
+
+    # S3 Sync
+    echo "Copying $SRC -> $TARGET"
+    if ! aws s3 sync "$SRC/client/" "$TARGET/" --only-show-errors --delete; then
+        echo -e "${RED}Error: S3 sync failed${NC}"
+        return 1
+    fi
+
+    # Replace robots.txt with environment-specific version
+    local ROBOTS_SRC="${ENV}_robots.txt"
+    echo "Setting robots.txt from $ROBOTS_SRC..."
+    if ! aws s3 cp "$TARGET/$ROBOTS_SRC" "$TARGET/robots.txt"; then
+        echo -e "${YELLOW}Warning: Could not copy $ROBOTS_SRC to robots.txt${NC}"
+    fi
+   # Lambda Update
+    echo "Updating Lambda function..."
+    if ! aws lambda update-function-code \
+        --function-name "${PROJECT_ID}_${ENV}_website_ssr" \
+        --s3-bucket "$S3_BUCKET" \
+        --s3-key "builds/$COMMIT_SHA/server.zip" \
+        --publish --no-cli-pager; then
+        echo -e "${RED}Error: Lambda update failed${NC}"
+        return 1
+    fi
+
+    # Find CloudFront Distribution
+    echo "Searching for CloudFront distribution with tags env=$ENV and projectId=$PROJECT_ID..."
+
+    DISTRIBUTION_ARN=$(aws resourcegroupstaggingapi get-resources \
+        --resource-type-filters cloudfront:distribution \
+        --tag-filters \
+            Key=env,Values=$ENV \
+            Key=projectId,Values=$PROJECT_ID \
+        --query 'ResourceTagMappingList[0].ResourceARN' \
+        --output text)
+
+    if [ $? -ne 0 ]; then
+        echo -e "${RED}Error: Failed to query for CloudFront distribution${NC}"
+        return 1
+    fi
+
+    # Check if distribution was found
+    if [ -z "$DISTRIBUTION_ARN" ] || [ "$DISTRIBUTION_ARN" = "None" ]; then
+        echo -e "${RED}Error: No CloudFront distribution found with matching tags (env=$ENV, projectId=$PROJECT_ID)${NC}"
+        return 1
+    fi
+
+    # Extract distribution ID from ARN
+    DISTRIBUTION_ID=$(echo "$DISTRIBUTION_ARN" | awk -F'/' '{print $NF}')
+
+    if [ -z "$DISTRIBUTION_ID" ]; then
+        echo -e "${RED}Error: Failed to extract distribution ID from ARN${NC}"
+        return 1
+    fi
+
+    echo "Found distribution: $DISTRIBUTION_ID"
+
+    # Create invalidation
+    echo "Creating CloudFront invalidation..."
+    if ! aws cloudfront create-invalidation \
+        --distribution-id "$DISTRIBUTION_ID" \
+        --no-cli-pager \
+        --paths "/*"; then
+        echo -e "${RED}Error: CloudFront invalidation failed${NC}"
+        return 1
+    fi
+
+    echo -e "${GREEN}===== Deployment to $ENV complete =====${NC}"
+}
+
+# deploy <env> - preflight (auth + secret keys + build artifact), then code deploy
+deploy() {
+    local ENV=$1
+    if ! valid_env "$ENV"; then
+        echo -e "${RED}Error: environment required (dev|staging|prod). e.g. ./deploy deploy dev${NC}"
+        return 1
+    fi
+    preflight "$ENV" code || return 1
+    deploy_to_env "$ENV"
+}
+
+# ship <env> - build + deploy in one go (validates auth + secret first)
+ship() {
+    local ENV=$1
+    if ! valid_env "$ENV"; then
+        echo -e "${RED}Error: environment required (dev|staging|prod). e.g. ./deploy ship dev${NC}"
+        return 1
+    fi
+    preflight "$ENV" secret || return 1
+    build
+    deploy_to_env "$ENV"
+}
+
+# Derive the Terraform inputs the root module needs from the config above.
+# Anything else (base_domain, acm arn, per-env hostnames) comes from
+# infrastructure/deploy.env, already sourced at the top of this script.
+load_tf_vars() {
+    export TF_VAR_aws_account_number="$AWS_ACCOUNT_ID"
+    export TF_VAR_project_id="$PROJECT_ID"
+    return 0
+}
+
+# Build optional files read directly by Terraform before it evaluates archives.
+prepare_infra_artifacts() {
+    if jq -e '.scripts["prepare:infra"]' "$WEBSITE_DIR/package.json" >/dev/null 2>&1; then
+        echo -e "${YELLOW}Preparing Terraform artifacts...${NC}"
+        ( cd "$WEBSITE_DIR" && npm run prepare:infra )
+    fi
+}
+
+# Terraform for one env: init backend, plan (scoped), confirm, apply.
+# Assumes the caller already ran preflight + load_tf_vars.
+tf_apply_env() {
+    local ENV=$1
+
+    prepare_infra_artifacts || return 1
+
+    echo -e "${YELLOW}Initializing Terraform...${NC}"
+    terraform -chdir="$INFRA_DIR" init -reconfigure \
+        -backend-config="bucket=$TF_BACKEND_BUCKET" \
+        -backend-config="key=$TF_STATE_KEY" \
+        -backend-config="region=$AWS_REGION" \
+        -backend-config="use_lockfile=true" || return 1
+
+    local PLAN_FILE
+    PLAN_FILE="$(mktemp -t deploy-plan)"
+    echo -e "${YELLOW}Planning module.website_$ENV ...${NC}"
+    if ! terraform -chdir="$INFRA_DIR" plan -target="module.website_$ENV" -out="$PLAN_FILE"; then
+        echo -e "${RED}Error: terraform plan failed${NC}"
+        rm -f "$PLAN_FILE"
+        return 1
+    fi
+
+    echo ""
+    read -r -p "Apply this plan to ${ENV}? [y/N] " confirm
+    if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
+        echo -e "${YELLOW}Aborted. No changes applied.${NC}"
+        rm -f "$PLAN_FILE"
+        return 0
+    fi
+
+    local rc=0
+    terraform -chdir="$INFRA_DIR" apply "$PLAN_FILE" || rc=$?
+    rm -f "$PLAN_FILE"
+    if [ "$rc" -eq 0 ]; then
+        echo -e "${GREEN}===== Infra apply to $ENV complete =====${NC}"
+    fi
+    return $rc
+}
+
+# infra <env> - preflight, terraform init, plan (scoped to one env), confirm, apply
+infra() {
+    local ENV=$1
+    if ! valid_env "$ENV"; then
+        echo -e "${RED}Error: environment required (dev|staging|prod). e.g. ./deploy infra dev${NC}"
+        return 1
+    fi
+    load_tf_vars
+    preflight "$ENV" infra || return 1
+    tf_apply_env "$ENV"
+}
+
+# release <env> - deploy EVERYTHING to one env in the safe order:
+#   build SSR -> deploy code (S3 + Lambda + CloudFront) -> Terraform.
+# Code goes out before Terraform so a new Secrets Manager loader would be live
+# before Terraform swaps the Lambda's secret env vars for APP_SECRETS_ID.
+# (This template has no worker Lambda, so there is no worker build step.)
+release() {
+    local ENV=$1
+    if ! valid_env "$ENV"; then
+        echo -e "${RED}Error: environment required (dev|staging|prod). e.g. ./deploy release dev${NC}"
+        return 1
+    fi
+    load_tf_vars
+    preflight "$ENV" infra || return 1
+
+    build
+    deploy_to_env "$ENV"
+    tf_apply_env "$ENV"
+
+    echo -e "${GREEN}===== Release to $ENV complete (code + infra) =====${NC}"
+}
+
+# Add npm package(s) to the SSR Lambda layer (updates package.json + lock)
+layer_add() {
+    if [ $# -eq 0 ]; then
+        echo -e "${RED}Error: specify at least one package, e.g. ./deploy layer:add zod${NC}"
+        return 1
+    fi
+    echo -e "${YELLOW}Adding to layer: $*${NC}"
+    ( cd "$INFRA_DIR/lambda_layer/nodejs" && npm install "$@" )
+    echo -e "${GREEN}✓ Added. Run './deploy layer:dev' to build & deploy the layer${NC}"
+}
+
+# Build the SSR Lambda layer from package.json and deploy it to dev
+layer_dev() {
+    check_env
+    check_aws_auth
+
+    local LAYER_DIR="$INFRA_DIR/lambda_layer"
+    local LAYER_NAME="${PROJECT_ID}_website_ssr"
+    local ZIP="lambda_layer_website_ssr.zip"
+
+    echo -e "${YELLOW}===== Building Lambda layer =====${NC}"
+
+    cd "$LAYER_DIR/nodejs"
+
+    # package.json is the single source of truth. npm install reconciles the
+    # lock (in case package.json was hand-edited); npm ci then does a clean,
+    # lean reinstall (no dev/optional/scripts) to keep the layer small.
+    npm install
+    npm ci --omit=dev --omit=optional --ignore-scripts
+    npm audit fix || true
+
+    echo -e "${YELLOW}Pruning node_modules...${NC}"
+    find node_modules -type d \( \
+        -name "test" -o -name "tests" -o -name "__tests__" \
+        -o -name "docs" -o -name ".github" \
+    \) -prune -exec rm -rf '{}' +
+    find node_modules -type f \( \
+        -name "*.map" -o -name "*.ts" -o -name "*.d.ts" \
+        -o -name "*.md" -o -name "LICENSE*" -o -name "CHANGELOG*" \
+    \) -delete
+
+    echo -e "Layer size: ${YELLOW}$(du -hsx node_modules | cut -f1)${NC}"
+
+    cd "$LAYER_DIR"
+    rm -f "$ZIP"
+    zip -rq "$ZIP" nodejs
+
+    echo -e "${YELLOW}Uploading layer to S3...${NC}"
+    aws s3 cp "$ZIP" "s3://$S3_BUCKET/" --only-show-errors
+
+    echo -e "${YELLOW}Publishing new layer version...${NC}"
+    local LAYER_VERSION_ARN
+    LAYER_VERSION_ARN=$(aws lambda publish-layer-version \
+        --layer-name "$LAYER_NAME" \
+        --content S3Bucket="$S3_BUCKET",S3Key="$ZIP" \
+        --compatible-runtimes nodejs22.x \
+        --compatible-architectures x86_64 \
+        --query 'LayerVersionArn' \
+        --output text)
+    echo -e "New layer version: ${GREEN}$LAYER_VERSION_ARN${NC}"
+
+    # Attach to the dev SSR function (this template has no worker Lambda).
+    local FN="${PROJECT_ID}_dev_website_ssr"
+    echo "Attaching layer to $FN..."
+    aws lambda update-function-configuration \
+        --function-name "$FN" \
+        --layers "$LAYER_VERSION_ARN" \
+        --no-cli-pager >/dev/null
+
+    echo -e "${GREEN}===== Layer deployed to dev =====${NC}"
+    echo -e "${YELLOW}Note: this bypasses Terraform for fast iteration. The zip it built"
+    echo -e "is what 'terraform apply' uses, so a later apply re-publishes the same"
+    echo -e "layer for all environments.${NC}"
+}
+
+# Show usage
+usage() {
+    echo "Usage: ./deploy <command> [env]      (env = dev | staging | prod)"
+    echo ""
+    echo "Commands:"
+    echo "  build            Build and upload the artifact to S3 (env-agnostic)"
+    echo "  deploy <env>     Deploy code (S3 + Lambda + CloudFront) to env, after preflight"
+    echo "  ship <env>       Build + deploy code to env in one step"
+    echo "  infra <env>      Terraform for one env: preflight -> plan -> confirm -> apply"
+    echo "  release <env>    Everything: build + deploy code + Terraform"
+    echo "  check <env>      Run preflight only (auth + secret keys); report what's missing"
+    echo "  layer:add <pkg>  Add npm package(s) to the SSR Lambda layer"
+    echo "  layer:dev        Build the layer from package.json & deploy to dev"
+    echo ""
+    echo "Configuration (shell env or infrastructure/deploy.env):"
+    echo "  PROJECT_ID, AWS_ACCOUNT_ID, AWS_REGION, ARTIFACT_BUCKET,"
+    echo "  TF_BACKEND_BUCKET, TF_STATE_KEY_PREFIX, TF_VAR_base_domain,"
+    echo "  TF_VAR_aws_website_acm_arn"
+    echo "  Mirror the emergy platform repository variables used by"
+    echo "  .github/workflows/ so local runs and CI target the same resources."
+    echo ""
+    echo "Examples:"
+    echo "  ./deploy check prod"
+    echo "  ./deploy ship dev"
+    echo "  ./deploy release dev      # code + infra in one go"
+    echo "  ./deploy infra prod"
+    echo ""
+    echo "Back-compat aliases: deploy:dev, deploy:staging, deploy:prod"
+}
+
+# Main command handler
+case "$1" in
+    build)
+        build
+        ;;
+    deploy)
+        deploy "$2"
+        ;;
+    ship)
+        ship "$2"
+        ;;
+    infra)
+        infra "$2"
+        ;;
+    release)
+        release "$2"
+        ;;
+    check)
+        preflight "$2" secret
+        ;;
+    deploy:dev)
+        deploy "dev"
+        ;;
+    deploy:staging)
+        deploy "staging"
+        ;;
+    deploy:prod)
+        deploy "prod"
+        ;;
+    layer:add)
+        shift
+        layer_add "$@"
+        ;;
+    layer:dev)
+        layer_dev
+        ;;
+    -h|--help|help)
+        usage
+        ;;
+    *)
+        echo -e "${RED}Unknown command: $1${NC}"
+        echo ""
+        usage
+        exit 1
+        ;;
+esac
